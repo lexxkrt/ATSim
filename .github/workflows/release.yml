@@ -1,0 +1,129 @@
+name: Release
+
+# Каждый push в main (или ручной запуск) собирает новую сборку ATSim и публикует
+# GitHub Release. Версия: major.minor из Cargo.toml + третья цифра — номер сборки
+# (по умолчанию номер запуска workflow, github.run_number).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Номер сборки (третья цифра версии); пусто — номер запуска workflow"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compute version
+        id: ver
+        shell: pwsh
+        env:
+          INPUT_BUILD: ${{ inputs.build_number }}
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw -Encoding UTF8
+          if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') { throw "version not found in Cargo.toml" }
+          $major = $Matches[1]; $minor = $Matches[2]
+          $build = if ($env:INPUT_BUILD -and $env:INPUT_BUILD.Trim()) { $env:INPUT_BUILD.Trim() } else { "${{ github.run_number }}" }
+          if ($build -notmatch '^\d+$') { throw "Invalid build number: $build" }
+          $version = "$major.$minor.$build"
+          "build=$build" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+          "ATSIM_BUILD_NUMBER=$build" >> $env:GITHUB_ENV
+          "ATSIM_VERSION=$version" >> $env:GITHUB_ENV
+          Write-Host "ATSim $version (build $build)"
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $found = Get-ChildItem -Path "$env:ProgramFiles", "${env:ProgramFiles(x86)}" -Filter "ISCC.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $iscc = $found.FullName }
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+          Write-Host "ISCC: $iscc"
+
+      - name: Build installer
+        shell: pwsh
+        run: .\installer\build.ps1 -SkipCargo -BuildNumber "${{ steps.ver.outputs.build }}" -Iscc "$env:ISCC"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          BUILD_NUMBER: ${{ steps.ver.outputs.build }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Non-zero exit codes of gh are checked explicitly via $LASTEXITCODE.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $files = @(
+            "dist\ATSim-$env:VERSION-setup.exe",
+            "dist\ATSim-$env:VERSION-setup.exe.sha256",
+            "dist\ATSim-$env:VERSION-portable.exe",
+            "dist\ATSim-$env:VERSION-portable.exe.sha256"
+          )
+          foreach ($f in $files) { if (-not (Test-Path $f)) { throw "Missing release file: $f" } }
+          $lines = @(
+            ('Сборка ATSim {0} (номер сборки {1}).' -f $env:VERSION, $env:BUILD_NUMBER),
+            '',
+            '**Файлы релиза**',
+            ('- `ATSim-{0}-setup.exe` — установщик для Windows 10/11 (тихая установка: `/VERYSILENT /CURRENTUSER`).' -f $env:VERSION),
+            ('- `ATSim-{0}-portable.exe` — переносная версия без установки.' -f $env:VERSION),
+            '- Файлы `*.sha256` — контрольные суммы SHA-256.',
+            '',
+            '**Автоматическое обновление**',
+            'В ATSim встроено автообновление: при выходе новой сборки приложение само предложит скачать и установить её (меню «Справка → Проверить обновления…»). Установщик из этого релиза проверяется по SHA-256 и запускается в тихом режиме.',
+            '',
+            '**Нумерация версий**',
+            '`0.1.<номер сборки>`: старшие цифры не меняются, третья цифра — номер сборки (в CI — номер запуска workflow).'
+          )
+          $notesFile = 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesFile, ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $env:TAG --title "ATSim $env:VERSION" --notes-file $notesFile --latest
+          } else {
+            gh release create $env:TAG @files --title "ATSim $env:VERSION" --notes-file $notesFile --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed" }
+          Write-Host "Published release $env:TAG"
