@@ -303,6 +303,10 @@ impl App {
         }
         if self.update.rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
+        } else {
+            // Последнее событие обработано: окно обновления (или сообщение о результате)
+            // должно появиться сразу, не дожидаясь следующего ввода пользователя.
+            ctx.request_repaint();
         }
     }
 
