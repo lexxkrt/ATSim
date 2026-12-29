@@ -400,7 +400,7 @@ impl App {
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.label(
-                                                RichText::new(info.notes.trim())
+                                                RichText::new(updater::clean_notes(info.notes.trim()))
                                                     .size(12.0)
                                                     .color(c_text()),
                                             );
@@ -408,14 +408,19 @@ impl App {
                                 });
                             ui.add_space(6.0);
                         }
-                        ui.label(
-                            RichText::new(format!(
+                        let installer_line = if info.asset_size > 0 {
+                            format!(
                                 "Установщик: {} · {}",
                                 info.asset_name,
                                 fmt_size(info.asset_size)
-                            ))
-                            .size(11.5)
-                            .color(c_text_faint()),
+                            )
+                        } else {
+                            format!("Установщик: {}", info.asset_name)
+                        };
+                        ui.label(
+                            RichText::new(installer_line)
+                                .size(11.5)
+                                .color(c_text_faint()),
                         );
                         ui.add_space(1.0);
                         if link_button(ui, "Открыть страницу релиза на GitHub") {
@@ -445,21 +450,29 @@ impl App {
                                 .color(c_text()),
                         );
                         ui.add_space(8.0);
-                        let frac = if *total > 0 {
+                        // Размер установщика известен не всегда (резервная проверка без API):
+                        // тогда показываем бегущий индикатор и объём уже скачанного.
+                        let known_total = *total > 0;
+                        let frac = if known_total {
                             (*done as f32 / *total as f32).clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
-                        let pct = (frac * 100.0).round() as u32;
+                        let progress_text = if known_total {
+                            format!(
+                                "{}% · {} из {}",
+                                (frac * 100.0).round() as u32,
+                                fmt_size(*done),
+                                fmt_size(*total)
+                            )
+                        } else {
+                            format!("Загружено {}", fmt_size(*done))
+                        };
                         ui.add(
                             egui::ProgressBar::new(frac)
                                 .desired_width(ui.available_width())
-                                .text(format!(
-                                    "{}% · {} из {}",
-                                    pct,
-                                    fmt_size(*done),
-                                    fmt_size(*total)
-                                )),
+                                .animate(!known_total)
+                                .text(progress_text),
                         );
                         ui.add_space(6.0);
                         ui.label(

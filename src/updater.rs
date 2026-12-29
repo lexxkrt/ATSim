@@ -1,7 +1,9 @@
 //! Автоматическое обновление ATSim через публичные релизы GitHub.
 //!
 //! - `check_for_update()` запрашивает последний релиз (`/releases/latest`) и сравнивает
-//!   его версию с версией приложения (`VERSION`).
+//!   его версию с версией приложения (`VERSION`). Если GitHub API недоступен (например,
+//!   исчерпан лимит анонимных запросов), используется резервная проверка по публичному
+//!   редиректу `github.com/<репозиторий>/releases/latest`.
 //! - `download_update()` скачивает установщик `ATSim-*-setup.exe` во временный каталог
 //!   `%LOCALAPPDATA%\ATSim\updates`, проверяет контрольную сумму SHA-256 (из поля `digest`
 //!   релиза или из файла `*.sha256`) и сообщает о ходе загрузки.
@@ -24,6 +26,9 @@ pub const REPO: &str = "lexxkrt/ATSim";
 pub const RELEASES_URL: &str = "https://github.com/lexxkrt/ATSim/releases";
 /// API последнего опубликованного релиза.
 pub const API_LATEST: &str = "https://api.github.com/repos/lexxkrt/ATSim/releases/latest";
+/// Публичная страница последнего релиза: отвечает редиректом на `/releases/tag/<тег>`
+/// и не подпадает под ограничение частоты запросов GitHub API.
+pub const WEB_LATEST: &str = "https://github.com/lexxkrt/ATSim/releases/latest";
 
 /// Сообщение об отмене загрузки пользователем.
 pub const CANCELLED: &str = "Загрузка отменена";
@@ -177,6 +182,90 @@ pub fn parse_sha256_file(text: &str) -> Option<String> {
     None
 }
 
+/// Упростить Markdown описания релиза для показа в диалоге обновления: убрать
+/// выделение (`**`, обратные кавычки), заголовки и маркеры списка Markdown
+/// заменить на «•», пустые строки схлопнуть.
+pub fn clean_notes(md: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_code = false;
+    for raw in md.lines() {
+        let line = raw.trim_end();
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            out.push(line.to_string());
+            continue;
+        }
+        let mut s = t.trim_start_matches('#').trim_start().to_string();
+        if s.starts_with("- ") || s.starts_with("* ") {
+            s = format!("• {}", &s[2..]);
+        }
+        let s = s.replace("**", "").replace('`', "");
+        if s.trim().is_empty() {
+            if !out.last().map(|l: &String| l.trim().is_empty()).unwrap_or(true) {
+                out.push(String::new());
+            }
+        } else {
+            out.push(s);
+        }
+    }
+    while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// Допустимые символы тега релиза (он попадает в адреса загрузки).
+fn is_safe_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Извлечь тег релиза из адреса страницы релиза:
+/// `https://github.com/lexxkrt/ATSim/releases/tag/v0.1.12` → `v0.1.12`.
+pub fn tag_from_release_url(url: &str) -> Option<String> {
+    let rest = url.split("/releases/tag/").nth(1)?;
+    let tag = rest.split(['?', '#', '/']).next().unwrap_or("");
+    if !is_safe_tag(tag) || parse_version(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Собрать информацию об обновлении по тегу последнего релиза, не обращаясь к API.
+///
+/// Имена файлов в релизах ATSim предсказуемы (`ATSim-<версия>-setup.exe` и
+/// `ATSim-<версия>-setup.exe.sha256`), поэтому для резервной проверки достаточно
+/// тега: контрольная сумма будет взята из файла `*.sha256` при загрузке.
+pub fn info_from_tag(tag: &str) -> Result<UpdateInfo, String> {
+    let tag = tag.trim();
+    let version = normalize_version(tag)
+        .filter(|_| is_safe_tag(tag))
+        .ok_or_else(|| format!("Непонятный формат версии релиза: {}", tag))?;
+    let asset_name = format!("ATSim-{}-setup.exe", version);
+    let asset_url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        REPO, tag, asset_name
+    );
+    Ok(UpdateInfo {
+        version: version.clone(),
+        tag: tag.to_string(),
+        title: format!("ATSim {}", version),
+        notes: String::new(),
+        page_url: format!("{}/tag/{}", RELEASES_URL, tag),
+        asset_name,
+        asset_url: asset_url.clone(),
+        asset_size: 0,
+        sha256: None,
+        sha256_url: Some(format!("{}.sha256", asset_url)),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Загрузка по HTTPS (WinHTTP)
 // ---------------------------------------------------------------------------
@@ -193,8 +282,10 @@ mod http {
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_LOCATION: u32 = 33;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
     const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 2;
 
     #[link(name = "winhttp")]
@@ -298,17 +389,71 @@ mod http {
         match status {
             403 => "GitHub отклонил запрос (HTTP 403): возможно, превышен лимит запросов — попробуйте позже".into(),
             404 => "Релиз не найден на GitHub (HTTP 404)".into(),
+            429 => "GitHub временно ограничил частоту запросов (HTTP 429) — попробуйте позже".into(),
             s => format!("Сервер вернул ошибку HTTP {}", s),
         }
     }
 
+    /// Понятное описание ошибки HTTP: для 403/404/429 без тела ответа, для остальных
+    /// статусов — с началом тела (оно может содержать причину).
+    fn format_http_error(status: u32, body: &[u8]) -> String {
+        if matches!(status, 403 | 404 | 429) {
+            return status_error(status);
+        }
+        let text = String::from_utf8_lossy(body);
+        let short: String = text.trim().chars().take(200).collect();
+        if short.is_empty() {
+            status_error(status)
+        } else {
+            format!("{} ({})", status_error(status), short)
+        }
+    }
+
+    /// Прочитать строковый заголовок ответа (например, `Location`).
+    fn query_string_header(request: Handle, info_level: u32) -> Option<String> {
+        let mut buf = vec![0u16; 2048];
+        let mut len = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                request,
+                info_level,
+                null(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut len,
+                null_mut(),
+            )
+        };
+        if ok == 0 || len < 2 {
+            return None;
+        }
+        let chars = ((len as usize) / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..chars]);
+        let s = s.trim_end_matches('\0').trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    }
+
+    /// Ответ HTTP-запроса: статус, заголовок `Location` (если редиректы не выполнялись)
+    /// и тело (для успешного ответа — целиком).
+    struct RawResponse {
+        status: u32,
+        location: Option<String>,
+        body: Vec<u8>,
+    }
+
     /// Выполнить GET-запрос. Тело успешного ответа возвращается целиком; куски тела
     /// по мере поступления передаются в `on_chunk` (если он вернёт ошибку, загрузка прервётся).
-    pub fn get(
+    /// При `follow_redirects == false` редирект не выполняется, а его адрес возвращается
+    /// в поле `location`.
+    fn request(
         url: &str,
+        follow_redirects: bool,
         mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
         cancel: &AtomicBool,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<RawResponse, String> {
         let u = split_url(url)?;
         unsafe {
             let session = wrap(
@@ -339,8 +484,13 @@ mod http {
                 ),
                 "WinHttpOpenRequest",
             )?;
-            // Следовать перенаправлениям (GitHub отдаёт ассеты через редирект на CDN).
-            let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            // Следовать перенаправлениям (GitHub отдаёт ассеты через редирект на CDN)
+            // или, наоборот, прочитать адрес редиректа, не переходя по нему.
+            let policy: u32 = if follow_redirects {
+                WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
+            } else {
+                WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+            };
             let _ = WinHttpSetOption(
                 request.0,
                 WINHTTP_OPTION_REDIRECT_POLICY,
@@ -385,6 +535,11 @@ mod http {
                     std::io::Error::last_os_error()
                 ));
             }
+            let location = if follow_redirects {
+                None
+            } else {
+                query_string_header(request.0, WINHTTP_QUERY_LOCATION)
+            };
             let ok_status = status == 200;
             let mut body: Vec<u8> = Vec::new();
             let mut buf = vec![0u8; 64 * 1024];
@@ -429,21 +584,38 @@ mod http {
                     body.extend_from_slice(&chunk[..take]);
                 }
             }
-            if !ok_status {
-                // Для 403/404 достаточно понятного пояснения; для прочих статусов
-                // добавляем начало тела ответа (оно может содержать причину).
-                if matches!(status, 403 | 404) {
-                    return Err(status_error(status));
-                }
-                let text = String::from_utf8_lossy(&body);
-                let short: String = text.trim().chars().take(200).collect();
-                return Err(if short.is_empty() {
-                    status_error(status)
-                } else {
-                    format!("{} ({})", status_error(status), short)
-                });
-            }
-            Ok(body)
+            Ok(RawResponse {
+                status,
+                location,
+                body,
+            })
+        }
+    }
+
+    /// Обычный GET-запрос: тело ответа HTTP 200, иначе — понятная ошибка.
+    pub fn get(
+        url: &str,
+        on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        let resp = request(url, true, on_chunk, cancel)?;
+        if resp.status == 200 {
+            Ok(resp.body)
+        } else {
+            Err(format_http_error(resp.status, &resp.body))
+        }
+    }
+
+    /// GET-запрос без перехода по редиректу: адрес из заголовка `Location` для ответов
+    /// 301/302/303/307/308 (`Ok(None)` — редиректа нет, ответ 200).
+    pub fn redirect_location(url: &str) -> Result<Option<String>, String> {
+        let resp = request(url, false, |_| Ok(()), &AtomicBool::new(false))?;
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            Ok(resp.location)
+        } else if resp.status == 200 {
+            Ok(None)
+        } else {
+            Err(format_http_error(resp.status, &resp.body))
         }
     }
 }
@@ -459,16 +631,66 @@ pub fn http_get(_url: &str) -> Result<Vec<u8>, String> {
     Err("Автоматическое обновление поддерживается только в Windows".into())
 }
 
-/// Проверить наличие новой версии на GitHub. `Ok(None)` — установлена последняя версия.
+/// Резервная проверка обновлений без GitHub API: публичный адрес `/releases/latest`
+/// отвечает редиректом на страницу последнего релиза, из адреса которой берётся тег.
 #[cfg(windows)]
-pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
-    let body = http_get(API_LATEST)?;
-    let text = String::from_utf8_lossy(&body);
-    let info = parse_latest_release(&text)?;
+pub fn check_via_redirect() -> Result<Option<UpdateInfo>, String> {
+    let location = http::redirect_location(WEB_LATEST)?
+        .ok_or_else(|| "Не удалось определить последнюю версию релиза на GitHub".to_string())?;
+    let tag = tag_from_release_url(&location)
+        .ok_or_else(|| format!("Не удалось распознать версию релиза в адресе {}", location))?;
+    let info = info_from_tag(&tag)?;
     if is_newer(&info.version, VERSION) {
         Ok(Some(info))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn check_via_redirect() -> Result<Option<UpdateInfo>, String> {
+    Err("Автоматическое обновление поддерживается только в Windows".into())
+}
+
+/// Проверить наличие новой версии на GitHub. `Ok(None)` — установлена последняя версия.
+///
+/// Сначала используется GitHub API (`/releases/latest`): он отдаёт описание изменений,
+/// размер и контрольную сумму установщика. Анонимный доступ к API ограничен 60 запросами
+/// в час на IP-адрес, поэтому при любой ошибке API (например, HTTP 403) выполняется
+/// резервная проверка через публичный редирект `/releases/latest`.
+#[cfg(windows)]
+pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
+    let api_err = match http_get(API_LATEST) {
+        Ok(body) => {
+            let text = String::from_utf8_lossy(&body);
+            match parse_latest_release(&text) {
+                Ok(info) => {
+                    return Ok(if is_newer(&info.version, VERSION) {
+                        Some(info)
+                    } else {
+                        None
+                    });
+                }
+                Err(e) => e,
+            }
+        }
+        Err(e) => e,
+    };
+    let rate_limited = api_err.contains("403") || api_err.contains("429");
+    match check_via_redirect() {
+        Ok(res) => Ok(res),
+        Err(fallback_err) => {
+            if rate_limited {
+                // GitHub может кратковременно ограничивать запросы с общего IP-адреса:
+                // делаем короткую паузу и повторяем резервную проверку ещё раз.
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                check_via_redirect().map_err(|_| fallback_err)
+            } else {
+                // Ошибка API не связана с лимитом (например, некорректный ответ) —
+                // сообщаем именно её.
+                Err(api_err)
+            }
+        }
     }
 }
 
@@ -643,7 +865,9 @@ pub fn download_update(
                 done += chunk.len() as u64;
                 if done - last_report >= 64 * 1024 {
                     last_report = done;
-                    let total = if total_hint > 0 { total_hint.max(done) } else { done };
+                    // Если размер установщика неизвестен (резервная проверка без API),
+                    // сообщаем total = 0 — интерфейс покажет индикатор без процентов.
+                    let total = if total_hint > 0 { total_hint.max(done) } else { 0 };
                     progress(done, total);
                 }
                 Ok(())
@@ -655,7 +879,7 @@ pub fn download_update(
             let _ = std::fs::remove_file(&part);
             return Err(if e == CANCELLED { CANCELLED.to_string() } else { e });
         }
-        progress(done, done.max(total_hint));
+        progress(done, if total_hint > 0 { done.max(total_hint) } else { 0 });
     }
     if let Some(exp) = &expected {
         let actual = sha256_file(&part)?;
@@ -945,6 +1169,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clean_notes_strips_markdown() {
+        let md = "# Заголовок\n\nСборка **ATSim 0.1.2** (номер `2`).\n\n\n**Файлы релиза**\n- `ATSim-0.1.2-setup.exe` — установщик.\n* пункт\n```\nкод **без изменений**\n```\n\n";
+        let out = clean_notes(md);
+        assert_eq!(
+            out,
+            "Заголовок\n\nСборка ATSim 0.1.2 (номер 2).\n\nФайлы релиза\n• ATSim-0.1.2-setup.exe — установщик.\n• пункт\nкод **без изменений**"
+        );
+        assert_eq!(clean_notes(""), "");
+    }
+
+    #[test]
+    fn tag_from_release_url_extracts_version_tag() {
+        assert_eq!(
+            tag_from_release_url("https://github.com/lexxkrt/ATSim/releases/tag/v0.1.12").as_deref(),
+            Some("v0.1.12")
+        );
+        assert_eq!(
+            tag_from_release_url("https://github.com/lexxkrt/ATSim/releases/tag/v0.1.7?foo=1#top")
+                .as_deref(),
+            Some("v0.1.7")
+        );
+        assert_eq!(tag_from_release_url("https://github.com/lexxkrt/ATSim/releases/tag/v0.1.7/").as_deref(), Some("v0.1.7"));
+        // Не адрес релиза, недопустимый тег или тег без версии.
+        assert_eq!(tag_from_release_url("https://github.com/lexxkrt/ATSim/releases"), None);
+        assert_eq!(tag_from_release_url("https://github.com/lexxkrt/ATSim/releases/tag/latest"), None);
+        assert_eq!(tag_from_release_url("https://github.com/lexxkrt/ATSim/releases/tag/v0.1.x"), None);
+        // Из адреса с лишним путём берётся только безопасный сегмент тега.
+        assert_eq!(
+            tag_from_release_url("https://github.com/lexxkrt/ATSim/releases/tag/v0.1.2/../evil").as_deref(),
+            Some("v0.1.2")
+        );
+    }
+
+    #[test]
+    fn info_from_tag_builds_predictable_urls() {
+        let info = info_from_tag("v0.1.12").unwrap();
+        assert_eq!(info.version, "0.1.12");
+        assert_eq!(info.tag, "v0.1.12");
+        assert_eq!(info.title, "ATSim 0.1.12");
+        assert_eq!(info.notes, "");
+        assert_eq!(info.page_url, "https://github.com/lexxkrt/ATSim/releases/tag/v0.1.12");
+        assert_eq!(info.asset_name, "ATSim-0.1.12-setup.exe");
+        assert_eq!(
+            info.asset_url,
+            "https://github.com/lexxkrt/ATSim/releases/download/v0.1.12/ATSim-0.1.12-setup.exe"
+        );
+        assert_eq!(
+            info.sha256_url.as_deref(),
+            Some("https://github.com/lexxkrt/ATSim/releases/download/v0.1.12/ATSim-0.1.12-setup.exe.sha256")
+        );
+        assert_eq!(info.asset_size, 0);
+        assert_eq!(info.sha256, None);
+        assert!(info_from_tag("latest").is_err());
+        assert!(info_from_tag("v0.1").is_err());
+        assert!(info_from_tag("v0.1.2/evil").is_err());
+    }
+
     /// Живая проверка GitHub (запускается вручную: `cargo test live_check -- --ignored --nocapture`).
     #[test]
     #[ignore]
@@ -956,6 +1238,24 @@ mod tests {
             ),
             Ok(None) => println!("Установлена последняя версия ({})", VERSION),
             Err(e) => panic!("Ошибка проверки обновлений: {}", e),
+        }
+    }
+
+    /// Живая проверка резервного пути без GitHub API.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_check_redirect_fallback() {
+        let loc = http::redirect_location(WEB_LATEST).expect("редирект /releases/latest");
+        let tag = loc
+            .as_deref()
+            .and_then(tag_from_release_url)
+            .expect("тег версии в адресе редиректа");
+        println!("Резервная проверка: {} → {}", WEB_LATEST, tag);
+        match check_via_redirect() {
+            Ok(Some(info)) => println!("Доступно обновление: {} — {}", info.version, info.asset_url),
+            Ok(None) => println!("Установлена последняя версия ({})", VERSION),
+            Err(e) => panic!("Ошибка резервной проверки: {}", e),
         }
     }
 }
