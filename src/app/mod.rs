@@ -669,6 +669,8 @@ impl eframe::App for App {
         self.pump(ctx);
         // События фоновой проверки/загрузки обновления (потоки не блокируют интерфейс).
         self.poll_updates(ctx);
+        // Пока приложение открыто, раз в час проверяем обновления заново.
+        self.maybe_periodic_check(ctx);
         let mut actions: Vec<Action> = Vec::new();
         let modal_open = !matches!(self.modal, Modal::None) || self.update.show_dialog;
         if !modal_open {

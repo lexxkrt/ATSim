@@ -18,14 +18,38 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Интервал автоматической проверки обновлений при запуске — раз в сутки.
-pub(crate) const AUTO_CHECK_INTERVAL: u64 = 24 * 60 * 60;
+/// Минимальный интервал между автоматическими проверками обновлений при запуске:
+/// 5 минут (защита от частых перезапусков). Раньше проверка шла не чаще раза в сутки,
+/// из-за чего сборка, выпущенная вскоре после предыдущей проверки, не предлагалась
+/// автоматически до следующего дня.
+pub(crate) const AUTO_CHECK_MIN_GAP: u64 = 5 * 60;
+/// Период повторной автоматической проверки, пока приложение открыто: раз в час.
+pub(crate) const AUTO_CHECK_PERIOD: u64 = 60 * 60;
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Пора ли автоматически проверять обновления при запуске: с прошлой проверки прошло
+/// не меньше `AUTO_CHECK_MIN_GAP`. Если время последней проверки в будущем (сбились
+/// часы), проверяем — иначе обновления перестали бы предлагаться до «наступления» даты.
+pub(crate) fn auto_check_due(now: u64, last_check: u64) -> bool {
+    last_check > now || now - last_check >= AUTO_CHECK_MIN_GAP
+}
+
+/// Пора ли повторять автоматическую проверку, пока приложение открыто: раз в
+/// `AUTO_CHECK_PERIOD`, если сейчас нет проверки, загрузки, готового установщика или
+/// ошибки, требующей действия пользователя. Найденное, но отложенное обновление
+/// (`Available`) перепроверяется — вдруг за это время вышла ещё более новая сборка.
+pub(crate) fn periodic_check_due(now: u64, last_check: u64, phase: &UpdatePhase) -> bool {
+    let pending = matches!(
+        phase,
+        UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Available(_)
+    );
+    pending && (last_check > now || now - last_check >= AUTO_CHECK_PERIOD)
 }
 
 /// Состояние обновления, отображаемое в диалоговом окне.
@@ -102,16 +126,38 @@ fn link_button(ui: &mut egui::Ui, text: &str) -> bool {
 
 impl App {
     /// При запуске: автоматическая проверка обновлений, если она включена и с прошлой
-    /// проверки прошло больше суток.
+    /// проверки прошло не меньше `AUTO_CHECK_MIN_GAP` (5 минут).
     pub(crate) fn maybe_auto_check(&mut self) {
         if !self.settings.auto_update {
             return;
         }
-        let now = unix_now();
-        if now.saturating_sub(self.settings.last_update_check) < AUTO_CHECK_INTERVAL {
+        if auto_check_due(unix_now(), self.settings.last_update_check) {
+            self.start_update_check(false);
+        }
+    }
+
+    /// Пока приложение открыто: раз в `AUTO_CHECK_PERIOD` (час) проверять обновления
+    /// заново, чтобы не пропустить сборку, выпущенную после запуска.
+    pub(crate) fn maybe_periodic_check(&mut self, ctx: &Context) {
+        if !self.settings.auto_update {
             return;
         }
-        self.start_update_check(false);
+        let now = unix_now();
+        if periodic_check_due(now, self.settings.last_update_check, &self.update.phase) {
+            self.start_update_check(false);
+        } else if matches!(
+            self.update.phase,
+            UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Available(_)
+        ) {
+            // Разбудить интерфейс к моменту следующей проверки (не реже раза в 5 минут).
+            let elapsed = if self.settings.last_update_check > now {
+                0
+            } else {
+                now - self.settings.last_update_check
+            };
+            let wait = AUTO_CHECK_PERIOD.saturating_sub(elapsed).clamp(1, 300);
+            ctx.request_repaint_after(Duration::from_secs(wait));
+        }
     }
 
     /// Запустить проверку обновлений в фоновом потоке.
@@ -130,7 +176,6 @@ impl App {
                 }
                 return;
             }
-            UpdatePhase::Available(_) if !manual => return,
             _ => {}
         }
         let (tx, rx) = mpsc::channel();
@@ -692,5 +737,75 @@ impl App {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_info() -> UpdateInfo {
+        updater::info_from_tag("v0.1.9").unwrap()
+    }
+
+    #[test]
+    fn auto_check_runs_on_every_launch_after_short_gap() {
+        let now = 2_000_000_000u64;
+        // Первый запуск (проверок ещё не было) и обычный запуск после проверки.
+        assert!(auto_check_due(now, 0));
+        assert!(!auto_check_due(now, now));
+        assert!(!auto_check_due(now, now - (AUTO_CHECK_MIN_GAP - 1)));
+        assert!(auto_check_due(now, now - AUTO_CHECK_MIN_GAP));
+        // Сценарий из жизни: проверка при установке 0.1.4 (сказала «последняя версия»),
+        // через 28 минут вышла 0.1.5 — при следующем запуске проверка должна пройти,
+        // а не ждать сутки.
+        assert!(auto_check_due(now, now - 28 * 60));
+        assert!(auto_check_due(now, now - 24 * 60 * 60));
+        // Часы сбились назад (отметка о проверке «из будущего») — не блокируем проверки.
+        assert!(auto_check_due(now, now + 3600));
+    }
+
+    #[test]
+    fn periodic_check_runs_hourly_only_without_pending_action() {
+        let now = 2_000_000_000u64;
+        let i = sample_info();
+        let hour_ago = now - AUTO_CHECK_PERIOD;
+        // Спокойные состояния: раз в час (и сразу, если отметка из будущего).
+        assert!(periodic_check_due(now, hour_ago, &UpdatePhase::Idle));
+        assert!(periodic_check_due(now, hour_ago, &UpdatePhase::UpToDate));
+        assert!(periodic_check_due(now, hour_ago, &UpdatePhase::Available(i.clone())));
+        assert!(periodic_check_due(now, now + 120, &UpdatePhase::UpToDate));
+        // Час ещё не прошёл — рано.
+        assert!(!periodic_check_due(now, hour_ago + 1, &UpdatePhase::Idle));
+        assert!(!periodic_check_due(now, now, &UpdatePhase::UpToDate));
+        // Идёт проверка, загрузка, установщик готов или ошибка — не вмешиваемся,
+        // даже если прошло много времени.
+        let long_ago = now - 24 * 60 * 60;
+        assert!(!periodic_check_due(now, long_ago, &UpdatePhase::Checking));
+        assert!(!periodic_check_due(
+            now,
+            long_ago,
+            &UpdatePhase::Downloading {
+                info: i.clone(),
+                done: 10,
+                total: 100
+            }
+        ));
+        assert!(!periodic_check_due(
+            now,
+            long_ago,
+            &UpdatePhase::Ready {
+                info: i.clone(),
+                path: PathBuf::from("setup.exe")
+            }
+        ));
+        assert!(!periodic_check_due(
+            now,
+            long_ago,
+            &UpdatePhase::Error {
+                message: "нет сети".into(),
+                info: None
+            }
+        ));
     }
 }
