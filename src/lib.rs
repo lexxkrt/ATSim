@@ -5,6 +5,7 @@
 pub mod app;
 pub mod avr;
 pub mod devices;
+pub mod flash;
 pub mod schematic;
 pub mod settings;
 pub mod sim;

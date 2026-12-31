@@ -136,6 +136,10 @@ impl App {
                             actions.push(Action::LoadFirmware);
                             ui.close_menu();
                         }
+                        if menu_item(ui, "Прошить в МК (USBasp)…", "", true) {
+                            actions.push(Action::FlashMcu);
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if menu_item(ui, "Закрыть вкладку", "Ctrl+W", true) {
                             actions.push(Action::CloseActive);
@@ -569,6 +573,18 @@ impl App {
                         .on_hover_text(format!("Загружена прошивка: {}", fw_name));
                     } else {
                         ui.label(RichText::new("прошивка не загружена").size(12.0).color(c_text_faint()));
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Прошить в МК…").size(12.8))
+                                .min_size(vec2(0.0, 28.0)),
+                        )
+                        .on_hover_text(
+                            "Прошить загруженную прошивку в реальный микроконтроллер через программатор USBasp (avrdude)",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::FlashMcu);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if accent_button(ui, "+ Создать модуль")

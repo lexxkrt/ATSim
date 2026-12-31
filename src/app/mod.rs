@@ -1,6 +1,7 @@
 ﻿//! Приложение ATSim: вкладки проектов, меню, панель инструментов, вкладки и модальные окна.
 
 pub mod examples;
+mod flash;
 pub mod session;
 mod shell;
 mod update;
@@ -25,6 +26,8 @@ pub enum Action {
     CloseActive,
     CloseTab(usize),
     LoadFirmware,
+    /// Прошить загруженную прошивку в реальный МК через USBasp (avrdude).
+    FlashMcu,
     LoadExample(usize),
     DeleteSelected,
     FitView,
@@ -50,6 +53,7 @@ pub(crate) enum Modal {
     Help,
     About,
     Update,
+    Flash(flash::FlashState),
     Message { title: String, text: String },
     Builder(BuilderState),
 }
@@ -265,6 +269,11 @@ impl App {
                     self.modal = Modal::Update;
                 }
             }
+            Modal::Flash(mut st) => {
+                if self.flash_dialog(ctx, &mut st) {
+                    self.modal = Modal::Flash(st);
+                }
+            }
             Modal::Message { title, text } => {
                 if !dialogs::message(ctx, &title, &text) {
                     self.modal = Modal::Message { title, text };
@@ -375,6 +384,7 @@ impl App {
             Action::CloseActive => self.request_close_tab(self.active),
             Action::CloseTab(i) => self.request_close_tab(i),
             Action::LoadFirmware => self.load_firmware_dialog(),
+            Action::FlashMcu => self.open_flash_dialog(),
             Action::LoadExample(i) => self.open_example(i),
             Action::DeleteSelected => {
                 if let Some(s) = self.sessions.get_mut(self.active) {

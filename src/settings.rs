@@ -1,5 +1,6 @@
 //! Настройки приложения: тема оформления, автоматическая проверка обновлений,
-//! время последней проверки и версия обновления, отложенная пользователем.
+//! время последней проверки и версия обновления, отложенная пользователем,
+//! параметры прошивки через USBasp (путь к avrdude, скорость ISP, проверка).
 //!
 //! Файл: `%APPDATA%\ATSim\settings.txt`. Формат — строки `ключ=значение`.
 //! Старый формат (одна строка `dark` или `light`) по-прежнему читается.
@@ -17,6 +18,13 @@ pub struct Settings {
     /// Версия обновления, которую пользователь отложил кнопкой «Позже»
     /// (автоматическая проверка не будет предлагать её снова).
     pub skipped_version: Option<String>,
+    /// Путь к avrdude.exe для прошивки через USBasp (`None` — искать автоматически).
+    pub flash_avrdude: Option<String>,
+    /// Проверять прошивку после записи (`avrdude -U flash:v:...`).
+    pub flash_verify: bool,
+    /// Скорость ISP для avrdude (`-B`): частота (`125kHz`) или период в мкс (`10`);
+    /// `None` — не передавать параметр (скорость avrdude по умолчанию).
+    pub flash_sck: Option<String>,
 }
 
 impl Default for Settings {
@@ -26,6 +34,9 @@ impl Default for Settings {
             auto_update: true,
             last_update_check: 0,
             skipped_version: None,
+            flash_avrdude: None,
+            flash_verify: true,
+            flash_sck: Some(crate::flash::DEFAULT_SCK.to_string()),
         }
     }
 }
@@ -88,6 +99,15 @@ impl Settings {
                 "skipped_version" => {
                     s.skipped_version = if v.is_empty() { None } else { Some(v.to_string()) };
                 }
+                "flash_avrdude" => {
+                    s.flash_avrdude = if v.is_empty() { None } else { Some(v.to_string()) };
+                }
+                "flash_verify" => {
+                    s.flash_verify = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
+                }
+                "flash_sck" => {
+                    s.flash_sck = if v.is_empty() { None } else { Some(v.to_string()) };
+                }
                 _ => {}
             }
         }
@@ -102,6 +122,15 @@ impl Settings {
         if let Some(v) = &self.skipped_version {
             out.push_str(&format!("skipped_version={}\n", v));
         }
+        out.push_str(&format!(
+            "flash_avrdude={}\n",
+            self.flash_avrdude.as_deref().unwrap_or("")
+        ));
+        out.push_str(&format!("flash_verify={}\n", if self.flash_verify { "1" } else { "0" }));
+        out.push_str(&format!(
+            "flash_sck={}\n",
+            self.flash_sck.as_deref().unwrap_or("")
+        ));
         out
     }
 }
@@ -126,6 +155,9 @@ mod tests {
             auto_update: false,
             last_update_check: 1_767_225_600,
             skipped_version: Some("0.1.7".into()),
+            flash_avrdude: Some("C:\\avr\\bin\\avrdude.exe".into()),
+            flash_verify: false,
+            flash_sck: Some("10".into()),
         };
         let text = s.to_text();
         assert_eq!(Settings::parse(&text), s);
@@ -138,5 +170,24 @@ mod tests {
         assert!(!s.auto_update);
         assert_eq!(s.last_update_check, 42);
         assert_eq!(s.skipped_version.as_deref(), Some("0.1.9"));
+        // Параметры прошивки по умолчанию: путь не задан, проверка включена, 125 кГц.
+        assert_eq!(s.flash_avrdude, None);
+        assert!(s.flash_verify);
+        assert_eq!(s.flash_sck.as_deref(), Some("125kHz"));
+    }
+
+    #[test]
+    fn flash_settings_are_read_and_cleared() {
+        let s = Settings::parse(
+            "flash_avrdude=C:\\Program Files\\avrdude\\avrdude.exe\nflash_verify=0\nflash_sck=10\n",
+        );
+        assert_eq!(s.flash_avrdude.as_deref(), Some("C:\\Program Files\\avrdude\\avrdude.exe"));
+        assert!(!s.flash_verify);
+        assert_eq!(s.flash_sck.as_deref(), Some("10"));
+        // Пустые значения очищают параметр (скорость по умолчанию / автопоиск).
+        let empty = Settings::parse("flash_avrdude=\nflash_sck=\nflash_verify=1\n");
+        assert_eq!(empty.flash_avrdude, None);
+        assert_eq!(empty.flash_sck, None);
+        assert!(empty.flash_verify);
     }
 }
