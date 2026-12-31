@@ -189,6 +189,7 @@ fn examples_with_shared_nets_have_junction_dots() {
     assert_eq!(dots(1), 2, "кнопка и реле: два узла на шине GND");
     assert_eq!(dots(2), 4, "термометр: узел VCC и три узла на шине GND");
     assert_eq!(dots(3), 1, "часы: узел GND TM1637 на проводе катода LED");
+    assert_eq!(dots(4), 0, "UART и мигание (ATtiny2313): провода не соединяются друг с другом");
     for idx in 0..examples::EXAMPLES.len() {
         let sch = examples::build_example(idx).sch;
         for j in &sch.junctions {

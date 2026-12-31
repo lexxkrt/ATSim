@@ -1,5 +1,6 @@
 //! Интерпретатор системы команд AVR (AVRe, 16-битные инструкции).
-//! Поддерживаются ATtiny13 и ATmega8: GPIO, таймеры/счётчики, АЦП, USART (mega8), EEPROM.
+//! Поддерживаются ATtiny13, ATtiny2313 и ATmega8: GPIO, таймеры/счётчики, АЦП
+//! (ATtiny13/ATmega8), USART (ATtiny2313/ATmega8), EEPROM.
 
 use crate::avr::{parse_intel_hex, Chip, DeviceInfo};
 use std::collections::VecDeque;
@@ -19,6 +20,7 @@ pub const FLAG_I: u8 = 0x80;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Port {
+    A,
     B,
     C,
     D,
@@ -132,6 +134,26 @@ impl Cpu {
                 ("PB4", Port::B, 4),
                 ("PB5", Port::B, 5),
             ],
+            Chip::Attiny2313 => &[
+                ("PB0", Port::B, 0),
+                ("PB1", Port::B, 1),
+                ("PB2", Port::B, 2),
+                ("PB3", Port::B, 3),
+                ("PB4", Port::B, 4),
+                ("PB5", Port::B, 5),
+                ("PB6", Port::B, 6),
+                ("PB7", Port::B, 7),
+                ("PD0", Port::D, 0),
+                ("PD1", Port::D, 1),
+                ("PD2", Port::D, 2),
+                ("PD3", Port::D, 3),
+                ("PD4", Port::D, 4),
+                ("PD5", Port::D, 5),
+                ("PD6", Port::D, 6),
+                ("PA0", Port::A, 0),
+                ("PA1", Port::A, 1),
+                ("PA2", Port::A, 2),
+            ],
             Chip::Atmega8 => &[
                 ("PB0", Port::B, 0),
                 ("PB1", Port::B, 1),
@@ -231,9 +253,11 @@ impl Cpu {
         self.irq_block = false;
         self.total_instructions = 0;
         self.twi_req = None;
-        if self.chip == Chip::Atmega8 {
+        if matches!(self.chip, Chip::Atmega8 | Chip::Attiny2313) {
             // UCSRA: UDRE = 1 после сброса
             self.data[0x2B] = 0x20;
+        }
+        if self.chip == Chip::Atmega8 {
             // TWI (ATmega8): TWBR=0x20, TWSR=0x21, TWAR=0x22, TWDR=0x23, TWCR=0x56
             self.data[0x20] = 0x00;
             self.data[0x21] = 0xF8;
@@ -491,29 +515,104 @@ impl Cpu {
                 }
                 None
             }
+            Chip::Attiny2313 => {
+                // Векторы ATtiny2313: INT0=1, INT1=2, TIMER1_CAPT=3, TIMER1_COMPA=4,
+                // TIMER1_OVF=5, TIMER0_OVF=6, USART_RX=7, USART_UDRE=8, USART_TX=9,
+                // ANA_COMP=10, PCINT=11, TIMER1_COMPB=12, TIMER0_COMPA=13,
+                // TIMER0_COMPB=14, USI_START=15, USI_OVERFLOW=16, EEPROM_READY=17.
+                let gimsk = self.data[0x5B];
+                let gifr = self.data[0x5A];
+                if gimsk & 0x40 != 0 && gifr & 0x40 != 0 {
+                    return Some((1, IrqSrc::Int0));
+                }
+                if gimsk & 0x80 != 0 && gifr & 0x80 != 0 {
+                    return Some((2, IrqSrc::Int1));
+                }
+                let timsk = self.data[0x59];
+                let tifr = self.data[0x58];
+                if timsk & 0x40 != 0 && tifr & 0x40 != 0 {
+                    return Some((4, IrqSrc::Tim1CompA));
+                }
+                if timsk & 0x80 != 0 && tifr & 0x80 != 0 {
+                    return Some((5, IrqSrc::Tim1Ovf));
+                }
+                if timsk & 0x02 != 0 && tifr & 0x02 != 0 {
+                    return Some((6, IrqSrc::Tim0Ovf));
+                }
+                let ucsra = self.data[0x2B];
+                let ucsrb = self.data[0x2A];
+                if ucsrb & 0x80 != 0 && ucsra & 0x80 != 0 {
+                    return Some((7, IrqSrc::UartRx));
+                }
+                if ucsrb & 0x20 != 0 && ucsra & 0x20 != 0 {
+                    return Some((8, IrqSrc::UartUdre));
+                }
+                if ucsrb & 0x40 != 0 && ucsra & 0x40 != 0 {
+                    return Some((9, IrqSrc::UartTx));
+                }
+                if gimsk & 0x20 != 0 && gifr & 0x20 != 0 {
+                    return Some((11, IrqSrc::Pcint));
+                }
+                if timsk & 0x20 != 0 && tifr & 0x20 != 0 {
+                    return Some((12, IrqSrc::Tim1CompB));
+                }
+                if timsk & 0x01 != 0 && tifr & 0x01 != 0 {
+                    return Some((13, IrqSrc::Tim0CompA));
+                }
+                if timsk & 0x04 != 0 && tifr & 0x04 != 0 {
+                    return Some((14, IrqSrc::Tim0CompB));
+                }
+                if self.data[0x3C] & 0x08 != 0 {
+                    return Some((17, IrqSrc::EeReady));
+                }
+                None
+            }
         }
     }
 
     fn ack_irq(&mut self, src: IrqSrc) {
+        // Биты флагов TIFR зависят от модели МК (см. iotn13.h, iotn2313.h, iom8.h).
+        let tifr_bit = |bit: u8| -> u8 {
+            match self.chip {
+                Chip::Attiny13 => match bit {
+                    0 => 0x02, // TOV0
+                    1 => 0x04, // OCF0A
+                    2 => 0x08, // OCF0B
+                    _ => 0,
+                },
+                Chip::Attiny2313 => match bit {
+                    0 => 0x02, // TOV0
+                    1 => 0x01, // OCF0A
+                    2 => 0x04, // OCF0B
+                    3 => 0x08, // ICF1
+                    4 => 0x40, // OCF1A
+                    5 => 0x20, // OCF1B
+                    6 => 0x80, // TOV1
+                    _ => 0,
+                },
+                Chip::Atmega8 => match bit {
+                    0 => 0x01, // TOV0
+                    3 => 0x20, // ICF1
+                    4 => 0x10, // OCF1A
+                    5 => 0x08, // OCF1B
+                    6 => 0x04, // TOV1
+                    _ => 0,
+                },
+            }
+        };
         match src {
             IrqSrc::Int0 => self.data[0x5A] &= !0x40,
             IrqSrc::Int1 => self.data[0x5A] &= !0x80,
             IrqSrc::Pcint => self.data[0x5A] &= !0x20,
-            IrqSrc::Tim0Ovf => {
-                if self.chip == Chip::Attiny13 {
-                    self.data[0x58] &= !0x02;
-                } else {
-                    self.data[0x58] &= !0x01;
-                }
-            }
-            IrqSrc::Tim0CompA => self.data[0x58] &= !0x04,
-            IrqSrc::Tim0CompB => self.data[0x58] &= !0x08,
+            IrqSrc::Tim0Ovf => self.data[0x58] &= !tifr_bit(0),
+            IrqSrc::Tim0CompA => self.data[0x58] &= !tifr_bit(1),
+            IrqSrc::Tim0CompB => self.data[0x58] &= !tifr_bit(2),
             IrqSrc::Tim2Ovf => self.data[0x58] &= !0x40,
             IrqSrc::Tim2Comp => self.data[0x58] &= !0x80,
-            IrqSrc::Tim1Capt => self.data[0x58] &= !0x20,
-            IrqSrc::Tim1CompA => self.data[0x58] &= !0x10,
-            IrqSrc::Tim1CompB => self.data[0x58] &= !0x08,
-            IrqSrc::Tim1Ovf => self.data[0x58] &= !0x04,
+            IrqSrc::Tim1Capt => self.data[0x58] &= !tifr_bit(3),
+            IrqSrc::Tim1CompA => self.data[0x58] &= !tifr_bit(4),
+            IrqSrc::Tim1CompB => self.data[0x58] &= !tifr_bit(5),
+            IrqSrc::Tim1Ovf => self.data[0x58] &= !tifr_bit(6),
             IrqSrc::Adc => self.data[0x26] &= !0x10,
             IrqSrc::UartTx => self.data[0x2B] &= !0x40,
             IrqSrc::EeReady => self.data[0x3C] &= !0x08,
@@ -563,7 +662,7 @@ impl Cpu {
         self.deliver_rx();
     }
     pub(crate) fn deliver_rx(&mut self) {
-        if !self.rx_full && self.chip == Chip::Atmega8 {
+        if !self.rx_full && matches!(self.chip, Chip::Atmega8 | Chip::Attiny2313) {
             let ucsrb = self.data[0x2A];
             if ucsrb & 0x10 != 0 {
                 if let Some(b) = self.rx_queue.pop_front() {
@@ -599,13 +698,15 @@ impl Cpu {
         match (self.chip, port) {
             (_, Port::B) => Some((0x36, 0x37, 0x38)),
             (Chip::Atmega8, Port::C) => Some((0x33, 0x34, 0x35)),
-            (Chip::Atmega8, Port::D) => Some((0x30, 0x31, 0x32)),
+            (Chip::Atmega8, Port::D) | (Chip::Attiny2313, Port::D) => Some((0x30, 0x31, 0x32)),
+            (Chip::Attiny2313, Port::A) => Some((0x39, 0x3A, 0x3B)),
             _ => None,
         }
     }
 
     /// Подать на входы МК уровни, полученные из электрической модели схемы.
     pub fn apply_pin_levels(&mut self, levels: &[bool]) {
+        let mut pa = 0u8;
         let mut pb = 0u8;
         let mut pc = 0u8;
         let mut pd = 0u8;
@@ -615,14 +716,21 @@ impl Cpu {
                 continue;
             }
             match g.port {
+                Port::A => pa |= 1 << g.bit,
                 Port::B => pb |= 1 << g.bit,
                 Port::C => pc |= 1 << g.bit,
                 Port::D => pd |= 1 << g.bit,
             }
         }
         self.data[0x36] = pb;
-        self.data[0x33] = pc;
         self.data[0x30] = pd;
+        if self.chip == Chip::Atmega8 {
+            // PINC есть только у ATmega8; у ATtiny2313 по адресу 0x33 — GPIOR0.
+            self.data[0x33] = pc;
+        }
+        if self.chip == Chip::Attiny2313 {
+            self.data[0x39] = pa; // PINA
+        }
 
         let old: Vec<bool> = self.prev_levels.clone();
         self.prev_levels.clear();
@@ -660,6 +768,31 @@ impl Cpu {
             Chip::Atmega8 => {
                 // INT0 = PD2 (индекс 15), INT1 = PD3 (индекс 16)
                 for (pin_idx, flag, isc_shift) in [(15usize, 0x40u8, 0u8), (16usize, 0x80u8, 2u8)] {
+                    let level = levels.get(pin_idx).copied().unwrap_or(false);
+                    let was = old.get(pin_idx).copied().unwrap_or(false);
+                    let isc = (self.data[0x55] >> isc_shift) & 0x03;
+                    let trig = match isc {
+                        0 => !level,
+                        1 => level != was,
+                        2 => was && !level,
+                        _ => !was && level,
+                    };
+                    if trig {
+                        self.data[0x5A] |= flag;
+                    }
+                }
+            }
+            Chip::Attiny2313 => {
+                // PCINT0..7 = PB0..PB7 (индексы GPIO 0..7); PCMSK — io 0x20 (данные 0x40).
+                for i in 0..8 {
+                    let new = levels.get(i).copied().unwrap_or(false);
+                    let was = old.get(i).copied().unwrap_or(false);
+                    if new != was && self.data[0x40] & (1 << i) != 0 {
+                        self.data[0x5A] |= 0x20; // PCIF
+                    }
+                }
+                // INT0 = PD2 (индекс 10), INT1 = PD3 (индекс 11).
+                for (pin_idx, flag, isc_shift) in [(10usize, 0x40u8, 0u8), (11usize, 0x80u8, 2u8)] {
                     let level = levels.get(pin_idx).copied().unwrap_or(false);
                     let was = old.get(pin_idx).copied().unwrap_or(false);
                     let isc = (self.data[0x55] >> isc_shift) & 0x03;

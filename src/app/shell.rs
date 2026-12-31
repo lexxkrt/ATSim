@@ -826,7 +826,7 @@ impl App {
                         let mut to_add: Option<CompKind> = None;
                         let mut open = self.library_open;
 
-                        if library_group(ui, "Микроконтроллеры", 2, &mut open[0]) {
+                        if library_group(ui, "Микроконтроллеры", 3, &mut open[0]) {
                             if library_item(
                                 ui,
                                 "ATtiny13",
@@ -835,6 +835,15 @@ impl App {
                                 "ATtiny13: 8 выводов DIP, Timer0/Timer1, АЦП, компаратор (без USART)",
                             ) {
                                 to_add = Some(CompKind::Mcu { chip: Chip::Attiny13 });
+                            }
+                            if library_item(
+                                ui,
+                                "ATtiny2313",
+                                "2 КБ Flash · 128 Б ОЗУ · 20 выводов",
+                                Some(c_accent()),
+                                "ATtiny2313: 20 выводов DIP, Timer0/Timer1, USART, PCINT, компаратор (без АЦП)",
+                            ) {
+                                to_add = Some(CompKind::Mcu { chip: Chip::Attiny2313 });
                             }
                             if library_item(
                                 ui,

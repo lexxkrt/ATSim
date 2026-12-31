@@ -144,6 +144,12 @@ pub enum PinRole {
 }
 
 pub const TINY13_PINS: [&str; 8] = ["PB5", "PB3", "PB4", "GND", "PB0", "PB1", "PB2", "VCC"];
+/// ATtiny2313, DIP-20: PA2/RESET, PD0..PD1 (RXD/TXD), PA1/PA0 (XTAL2/XTAL1), PD2..PD5,
+/// GND, PD6, PB0..PB7 (PB5/MOSI, PB6/MISO, PB7/SCK), VCC.
+pub const TINY2313_PINS: [&str; 20] = [
+    "PA2", "PD0", "PD1", "PA1", "PA0", "PD2", "PD3", "PD4", "PD5", "GND", "PD6", "PB0", "PB1",
+    "PB2", "PB3", "PB4", "PB5", "PB6", "PB7", "VCC",
+];
 pub const MEGA8_PINS: [&str; 28] = [
     "PC6", "PD0", "PD1", "PD2", "PD3", "PD4", "VCC", "GND", "PB6", "PB7", "PD5", "PD6", "PD7",
     "PB0", "PB1", "PB2", "PB3", "PB4", "PB5", "AVCC", "AREF", "GND", "PC0", "PC1", "PC2", "PC3",
@@ -153,6 +159,7 @@ pub const MEGA8_PINS: [&str; 28] = [
 pub fn mcu_pin_names(chip: Chip) -> &'static [&'static str] {
     match chip {
         Chip::Attiny13 => &TINY13_PINS,
+        Chip::Attiny2313 => &TINY2313_PINS,
         Chip::Atmega8 => &MEGA8_PINS,
     }
 }
@@ -167,6 +174,28 @@ pub fn mcu_gpio_index(chip: Chip, pin: usize) -> Option<usize> {
             4 => Some(0), // PB0
             5 => Some(1), // PB1
             6 => Some(2), // PB2
+            _ => None,
+        },
+        // Порядок GPIO ATtiny2313: PB0..PB7 = 0..7, PD0..PD6 = 8..14, PA0..PA2 = 15..17.
+        Chip::Attiny2313 => match pin {
+            0 => Some(17),  // PA2
+            1 => Some(8),   // PD0
+            2 => Some(9),   // PD1
+            3 => Some(16),  // PA1
+            4 => Some(15),  // PA0
+            5 => Some(10),  // PD2
+            6 => Some(11),  // PD3
+            7 => Some(12),  // PD4
+            8 => Some(13),  // PD5
+            10 => Some(14), // PD6
+            11 => Some(0),  // PB0
+            12 => Some(1),  // PB1
+            13 => Some(2),  // PB2
+            14 => Some(3),  // PB3
+            15 => Some(4),  // PB4
+            16 => Some(5),  // PB5
+            17 => Some(6),  // PB6
+            18 => Some(7),  // PB7
             _ => None,
         },
         Chip::Atmega8 => match pin {
@@ -206,6 +235,8 @@ pub fn mcu_adc_channel(chip: Chip, pin: usize) -> Option<u8> {
             1 => Some(3), // PB3/ADC3
             _ => None,
         },
+        // У ATtiny2313 нет АЦП (только аналоговый компаратор).
+        Chip::Attiny2313 => None,
         Chip::Atmega8 => match pin {
             22 => Some(0),
             23 => Some(1),

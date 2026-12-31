@@ -407,6 +407,15 @@ impl App {
             let running = st.running();
             dialogs::show_modal(ctx, "Прошивка МК через USBasp", &mut open, |ui| {
                 ui.set_width(560.0);
+                let mut ready = false;
+                // Верхняя часть окна прокручивается (например, при раскрытой схеме подключения
+                // USBasp), а кнопки «Прошить» / «Закрыть» всегда остаются внизу.
+                ScrollArea::vertical()
+                    .id_salt("flash_body")
+                    .max_height(680.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new("Прошивка в реальный микроконтроллер")
@@ -445,7 +454,7 @@ impl App {
                             }
                             None => {
                                 ui.label(
-                                    RichText::new("Микроконтроллер: на схеме нет МК — добавьте ATtiny13 или ATmega8")
+                                    RichText::new("Микроконтроллер: на схеме нет МК — добавьте ATtiny13, ATtiny2313 или ATmega8")
                                         .size(12.3)
                                         .color(c_warn()),
                                 );
@@ -470,6 +479,21 @@ impl App {
                                 .color(c_text()),
                         );
                     });
+                ui.add_space(4.0);
+
+                // Схема подключения программатора к выводам МК (свернута по умолчанию).
+                if let Some(c) = chip {
+                    egui::CollapsingHeader::new(
+                        RichText::new("Схема подключения USBasp к МК (ISP)")
+                            .size(12.3)
+                            .color(c_text()),
+                    )
+                    .id_salt("flash_wiring")
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
+                        dialogs::usbasp_wiring(ui, c);
+                    });
+                }
                 ui.add_space(8.0);
 
                 // Путь к avrdude.
@@ -538,7 +562,7 @@ impl App {
                 match &sck_check {
                     Ok(_) => {
                         ui.label(
-                            RichText::new("Для ATtiny13 с частотой 1,2 МГц подходит 125kHz или медленнее; для ATmega8 на 8 МГц — тоже безопасно.")
+                            RichText::new("Для ATtiny13 (1,2 МГц) и ATtiny2313 (1 МГц) подходит 125kHz или медленнее; для ATmega8 на 8 МГц — тоже безопасно.")
                                 .size(11.3)
                                 .color(c_text_faint()),
                         );
@@ -693,6 +717,8 @@ impl App {
                             );
                         });
                 }
+                ready = preview.is_some() && fw_loaded;
+                    });
                 ui.add_space(10.0);
 
                 // Кнопки.
@@ -712,7 +738,6 @@ impl App {
                                 act = Act::Close;
                             }
                         } else {
-                            let ready = preview.is_some() && fw_loaded;
                             let label = if matches!(st.status, FlashStatus::Idle) {
                                 "Прошить"
                             } else {

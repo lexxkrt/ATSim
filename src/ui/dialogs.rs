@@ -3,8 +3,8 @@
 use super::theme::*;
 use crate::schematic::{CustomDef, CustomKind};
 use eframe::egui::{
-    self, vec2, Align, Align2, Color32, Context, Frame, Key, Layout, Margin, RichText, Rounding,
-    ScrollArea, Stroke, TextEdit, Ui,
+    self, pos2, vec2, Align, Align2, Color32, Context, Frame, Key, Layout, Margin, Rect, RichText,
+    Rounding, ScrollArea, Stroke, TextEdit, Ui,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,6 +127,104 @@ pub fn message(ctx: &Context, title: &str, text: &str) -> bool {
     !open || closed
 }
 
+/// Цвет провода ISP для сигнала (одинаково читается в светлой и тёмной темах).
+fn isp_color(signal: &str) -> Color32 {
+    match signal {
+        "MOSI" => Color32::from_rgb(230, 126, 34),
+        "MISO" => Color32::from_rgb(39, 174, 96),
+        "SCK" => Color32::from_rgb(48, 132, 214),
+        "RESET" => Color32::from_rgb(203, 67, 53),
+        "VCC" => Color32::from_rgb(142, 68, 173),
+        _ => Color32::from_rgb(120, 128, 138), // GND
+    }
+}
+
+/// Схема подключения программатора USBasp (10-контактный разъём ISP) к выводам
+/// выбранного микроконтроллера: цветные провода, контакты программатора и номера
+/// выводов корпуса DIP, распиновка разъёма и подсказки по питанию и скорости ISP.
+pub(crate) fn usbasp_wiring(ui: &mut Ui, chip: crate::avr::Chip) {
+    let wires = crate::flash::isp_wires(chip);
+    let pin_count = crate::schematic::mcu_pin_names(chip).len();
+    let width = ui.available_width().max(420.0);
+    let row_h = 25.0;
+    let pad = 9.0;
+    let header_h = 22.0;
+    let box_h = row_h * wires.len() as f32 + pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, box_h + header_h), egui::Sense::hover());
+    let left_w = 152.0;
+    let gap = 108.0_f32.min((width * 0.26).max(70.0));
+    let right_w = (width - left_w - gap).max(150.0);
+    let top = rect.top() + header_h;
+    let left_rect = Rect::from_min_size(pos2(rect.left(), top), vec2(left_w, box_h));
+    let right_rect =
+        Rect::from_min_size(pos2(rect.left() + left_w + gap, top), vec2(right_w, box_h));
+    let p = ui.painter();
+    for r in [left_rect, right_rect] {
+        p.rect_filled(r, Rounding::same(8.0), c_code_bg());
+        p.rect_stroke(r, Rounding::same(8.0), Stroke::new(1.0, c_border()));
+    }
+    p.text(
+        pos2(left_rect.center().x, rect.top() + 5.0),
+        Align2::CENTER_TOP,
+        "USBasp · разъём ISP",
+        bold_font(12.0),
+        c_text(),
+    );
+    p.text(
+        pos2(right_rect.center().x, rect.top() + 5.0),
+        Align2::CENTER_TOP,
+        format!("{} · корпус DIP-{}", chip.name(), pin_count),
+        bold_font(12.0),
+        c_text(),
+    );
+    for (i, w) in wires.iter().enumerate() {
+        let cy = top + pad + row_h * (i as f32 + 0.5);
+        let color = isp_color(w.signal);
+        let left_text = format!("{}  {}", w.usbasp_pins, w.signal);
+        p.text(
+            pos2(left_rect.left() + 9.0, cy),
+            Align2::LEFT_CENTER,
+            left_text,
+            mono_font(11.0),
+            c_text(),
+        );
+        let right_text = if w.mcu_note.is_empty() {
+            format!("{} (вывод {})", w.mcu_name, w.mcu_pin)
+        } else if w.signal == "VCC" || w.signal == "GND" {
+            format!("{} (вывод {}) + {}", w.mcu_name, w.mcu_pin, w.mcu_note)
+        } else {
+            format!("{} (вывод {}) — {}", w.mcu_name, w.mcu_pin, w.mcu_note)
+        };
+        p.text(
+            pos2(right_rect.left() + 9.0, cy),
+            Align2::LEFT_CENTER,
+            right_text,
+            mono_font(10.8),
+            c_text(),
+        );
+        let x1 = left_rect.right();
+        let x2 = right_rect.left();
+        p.line_segment([pos2(x1, cy), pos2(x2, cy)], Stroke::new(2.0, color));
+        p.circle_filled(pos2(x1, cy), 3.2, color);
+        p.circle_filled(pos2(x2, cy), 3.2, color);
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Распиновка разъёма USBasp (2×5, ключ — у контакта 1): 1 MOSI · 2 VCC · 3 NC · 4 GND · 5 RESET · 6 GND · 7 SCK · 8 GND · 9 MISO · 10 GND. Ориентируйтесь на ключ разъёма и подписи на плате программатора.",
+        )
+        .size(11.3)
+        .color(c_text_dim()),
+    );
+    for hint in crate::flash::isp_hints(chip) {
+        ui.label(
+            RichText::new(format!("• {}", hint))
+                .size(11.5)
+                .color(c_text_dim()),
+        );
+    }
+}
+
 fn help_section(ui: &mut Ui, title: &str, lines: &[&str]) {
     ui.label(RichText::new(title).font(bold_font(13.5)).color(c_text()));
     ui.add_space(2.0);
@@ -169,7 +267,7 @@ pub fn help(ctx: &Context) -> bool {
                     "• Точка останова: щелчок по кружку слева от команды в дизассемблере.",
                     "• Двойной щелчок по строке дизассемблера устанавливает PC на этот адрес (на паузе).",
                     "• Адреса PC и дизассемблера — байтовые, как в avr-objdump; в скобках показан номер слова.",
-                    "• Вкладки внизу: консоль UART (ATmega8), память (FLASH/ОЗУ/EEPROM/I/O), данные модулей.",
+                    "• Вкладки внизу: консоль UART (ATmega8 и ATtiny2313), память (FLASH/ОЗУ/EEPROM/I/O), данные модулей.",
                     "• Скорость симуляции — от 0,25× до 8× от реального времени; тактовая частота — в свойствах МК или на панели.",
                 ],
             );
@@ -178,11 +276,42 @@ pub fn help(ctx: &Context) -> bool {
                 "Прошивка и проекты",
                 &[
                     "• Поддерживаются Intel HEX и «сырой» двоичный BIN (BIN преобразуется в HEX при загрузке).",
-                    "• Прошивка реального МК: «Файл → Прошить в МК (USBasp)…» или кнопка «Прошить в МК…» на панели. Загруженная прошивка записывается через программатор USBasp с помощью avrdude (путь к avrdude.exe можно указать в окне; по умолчанию ищется в PATH, Arduino IDE и т. п.). Скорость ISP по умолчанию 125 кГц — она подходит для ATtiny13 на 1,2 МГц и для ATmega8; при ошибках связи задайте скорость медленнее (например, 10 мкс).",
+                    "• Прошивка реального МК: «Файл → Прошить в МК (USBasp)…» или кнопка «Прошить в МК…» на панели. Загруженная прошивка записывается через программатор USBasp с помощью avrdude (путь к avrdude.exe можно указать в окне; по умолчанию ищется в PATH, Arduino IDE и т. п.). Скорость ISP по умолчанию 125 кГц — она подходит для ATtiny13 на 1,2 МГц, ATtiny2313 на 1 МГц и для ATmega8; при ошибках связи задайте скорость медленнее (например, 10 мкс).",
                     "• Проект (.atsim.json) хранит схему, пользовательские модули, прошивку и тактовую частоту.",
-                    "• Примеры скомпилированы avr-gcc: мигание LED, кнопка+реле (ATtiny13), термометр (ATmega8).",
+                    "• Примеры скомпилированы avr-gcc: мигание LED, кнопка+реле (ATtiny13), UART и мигание (ATtiny2313), термометр и часы на DS1307 (ATmega8).",
                 ],
             );
+            ui.label(
+                RichText::new("Подключение программатора USBasp (ISP)")
+                    .font(bold_font(13.5))
+                    .color(c_text()),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Выберите микроконтроллер — на схеме показаны контакты разъёма USBasp и соответствующие выводы МК в корпусе DIP.")
+                    .size(12.3)
+                    .color(c_text_dim()),
+            );
+            ui.add_space(4.0);
+            let chip_id = egui::Id::new("help_usbasp_chip");
+            let mut chip = ui
+                .memory(|m| m.data.get_temp::<crate::avr::Chip>(chip_id))
+                .unwrap_or(crate::avr::Chip::Attiny13);
+            ui.horizontal(|ui| {
+                for c in [
+                    crate::avr::Chip::Attiny13,
+                    crate::avr::Chip::Attiny2313,
+                    crate::avr::Chip::Atmega8,
+                ] {
+                    if ui.selectable_label(chip == c, c.name()).clicked() {
+                        chip = c;
+                    }
+                }
+            });
+            ui.memory_mut(|m| m.data.insert_temp(chip_id, chip));
+            ui.add_space(4.0);
+            usbasp_wiring(ui, chip);
+            ui.add_space(9.0);
             help_section(
                 ui,
                 "Обновления",
@@ -266,7 +395,7 @@ pub fn about(ctx: &Context) -> AboutOutcome {
         ui.add_space(8.0);
         ui.label(
             RichText::new(
-                "Rust + egui/eframe. Симулятор ядра ATtiny13 и ATmega8, электрическая модель цепей, виртуальные модули TM1637, TM1650, 7-сегментный индикатор, матричная клавиатура, DS18B20, DS1307, кнопки, светодиоды, реле, потенциометр, конструктор собственных модулей. Светлая и тёмная темы оформления.",
+                "Rust + egui/eframe. Симулятор ядра ATtiny13, ATtiny2313 и ATmega8, электрическая модель цепей, виртуальные модули TM1637, TM1650, 7-сегментный индикатор, матричная клавиатура, DS18B20, DS1307, кнопки, светодиоды, реле, потенциометр, конструктор собственных модулей. Светлая и тёмная темы оформления.",
             )
             .size(12.5)
             .color(c_text()),

@@ -194,11 +194,15 @@ fn uart_tab(ui: &mut Ui, s: &mut Session, d: &mut DebugUi) {
         });
 
     ui.add_space(2.0);
-    let is_mega = s.sim.chip == crate::avr::Chip::Atmega8;
+    // USART есть у ATmega8 (PD1/TXD, PD0/RXD) и ATtiny2313 (PD1/TXD, PD0/RXD).
+    let has_usart = matches!(
+        s.sim.chip,
+        crate::avr::Chip::Atmega8 | crate::avr::Chip::Attiny2313
+    );
     ui.horizontal(|ui| {
         ui.label(RichText::new("→ МК:").size(12.0).color(c_text_dim()));
         let edit = ui.add_enabled(
-            is_mega,
+            has_usart,
             TextEdit::singleline(&mut d.uart_input)
                 .hint_text("например, ++++++ (порог термометра)")
                 .desired_width(260.0),
@@ -207,14 +211,14 @@ fn uart_tab(ui: &mut Ui, s: &mut Session, d: &mut DebugUi) {
         let mut send = false;
         if ui
             .add_enabled(
-                is_mega && !d.uart_input.trim().is_empty(),
+                has_usart && !d.uart_input.trim().is_empty(),
                 egui::Button::new("Отправить"),
             )
             .clicked()
         {
             send = true;
         }
-        if enter && is_mega && !d.uart_input.trim().is_empty() {
+        if enter && has_usart && !d.uart_input.trim().is_empty() {
             send = true;
         }
         if send {
@@ -224,9 +228,9 @@ fn uart_tab(ui: &mut Ui, s: &mut Session, d: &mut DebugUi) {
             d.uart_input.clear();
             edit.request_focus();
         }
-        if !is_mega {
+        if !has_usart {
             ui.label(
-                RichText::new("USART есть только у ATmega8")
+                RichText::new("USART есть у ATmega8 и ATtiny2313")
                     .size(11.5)
                     .color(c_text_faint()),
             );

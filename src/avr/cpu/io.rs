@@ -6,8 +6,15 @@ fn port_ios(chip: Chip) -> &'static [(u8, u8, u8)] {
     match chip {
         // (PINx, DDRx, PORTx) — адреса в пространстве ввода-вывода
         Chip::Attiny13 => &[(0x16, 0x17, 0x18)],
+        // ATtiny2313: Port D (0x10..0x12), Port B (0x16..0x18), Port A (0x19..0x1B).
+        Chip::Attiny2313 => &[(0x10, 0x11, 0x12), (0x16, 0x17, 0x18), (0x19, 0x1A, 0x1B)],
         Chip::Atmega8 => &[(0x10, 0x11, 0x12), (0x13, 0x14, 0x15), (0x16, 0x17, 0x18)],
     }
+}
+
+/// Есть ли у МК USART (ATmega8, ATtiny2313): UDR=0x0C, UCSRA=0x0B, UCSRB=0x0A.
+fn has_usart(chip: Chip) -> bool {
+    matches!(chip, Chip::Atmega8 | Chip::Attiny2313)
 }
 
 impl Cpu {
@@ -68,9 +75,10 @@ impl Cpu {
             0x3E => (self.sp >> 8) as u8,
             0x32 => self.t0_count as u8,
             0x24 if self.chip == Chip::Atmega8 => self.t2_count as u8,
-            0x2C if self.chip == Chip::Atmega8 => self.t1_count as u8,
-            0x2D if self.chip == Chip::Atmega8 => (self.t1_count >> 8) as u8,
-            0x0C if self.chip == Chip::Atmega8 => {
+            // TCNT1L/TCNT1H: у ATmega8 и ATtiny2313 это io 0x2C/0x2D (данные 0x4C/0x4D).
+            0x2C if matches!(self.chip, Chip::Atmega8 | Chip::Attiny2313) => self.t1_count as u8,
+            0x2D if matches!(self.chip, Chip::Atmega8 | Chip::Attiny2313) => (self.t1_count >> 8) as u8,
+            0x0C if has_usart(self.chip) => {
                 if self.rx_full {
                     self.rx_full = false;
                     self.data[0x2B] &= !0x80;
@@ -79,7 +87,11 @@ impl Cpu {
                     self.data[a]
                 }
             }
+            // UCSRC/UBRRH: у ATmega8 общий адрес io 0x20 с битом URSEL,
+            // у ATtiny2313 — отдельные регистры UBRRH (0x02) и UCSRC (0x03) без URSEL.
             0x20 if self.chip == Chip::Atmega8 => self.uart_ucsrc,
+            0x02 if self.chip == Chip::Attiny2313 => self.uart_ubrrh,
+            0x03 if self.chip == Chip::Attiny2313 => self.uart_ucsrc & 0x7F,
             _ => self.data[a],
         }
     }
@@ -107,7 +119,11 @@ impl Cpu {
             0x3E => self.sp = (self.sp & 0x00FF) | ((val as u16) << 8),
             0x3A => {
                 // GIFR: сброс флагов записью единицы
-                let mask = if self.chip == Chip::Attiny13 { 0x60 } else { 0xC0 };
+                let mask = match self.chip {
+                    Chip::Attiny13 => 0x60,
+                    Chip::Attiny2313 => 0xE0, // INTF1, INTF0, PCIF
+                    Chip::Atmega8 => 0xC0,
+                };
                 self.data[0x5A] &= !(val & mask);
             }
             0x38 => {
@@ -116,13 +132,14 @@ impl Cpu {
             }
             0x32 => self.t0_count = val as u16,
             0x24 if self.chip == Chip::Atmega8 => self.t2_count = val as u16,
-            0x2C if self.chip == Chip::Atmega8 => {
+            0x2C if matches!(self.chip, Chip::Atmega8 | Chip::Attiny2313) => {
                 self.t1_count = (self.t1_count & 0xFF00) | val as u16;
             }
-            0x2D if self.chip == Chip::Atmega8 => {
+            0x2D if matches!(self.chip, Chip::Atmega8 | Chip::Attiny2313) => {
                 self.t1_count = (self.t1_count & 0x00FF) | ((val as u16) << 8);
             }
-            0x06 => {
+            // ADCSRA есть только у ATtiny13 и ATmega8; у ATtiny2313 по адресу io 0x06 — CLKPR.
+            0x06 if self.chip != Chip::Attiny2313 => {
                 // ADCSRA
                 let old = self.data[0x26];
                 let mut nv = val & !0x10;
@@ -137,7 +154,7 @@ impl Cpu {
                 }
                 self.data[0x26] = nv;
             }
-            0x0C if self.chip == Chip::Atmega8 => {
+            0x0C if has_usart(self.chip) => {
                 // UDR
                 self.data[0x2C] = val;
                 let txen = self.data[0x2A] & 0x08 != 0;
@@ -148,7 +165,7 @@ impl Cpu {
                     }
                 }
             }
-            0x0B if self.chip == Chip::Atmega8 => {
+            0x0B if has_usart(self.chip) => {
                 // UCSRA: TXC сбрасывается записью 1; U2X доступен для записи; остальные флаги только для чтения
                 let old = self.data[0x2B];
                 let mut nv = old & !(0x02 | 0x40);
@@ -158,16 +175,24 @@ impl Cpu {
                 }
                 self.data[0x2B] = nv;
             }
-            0x0A if self.chip == Chip::Atmega8 => {
+            0x0A if has_usart(self.chip) => {
                 self.data[0x2A] = val;
             }
             0x20 if self.chip == Chip::Atmega8 => {
-                // UCSRC / UBRRH
+                // UCSRC / UBRRH (ATmega8): общий адрес, выбор по биту URSEL (7)
                 if val & 0x80 != 0 {
                     self.uart_ucsrc = val;
                 } else {
                     self.uart_ubrrh = val;
                 }
+            }
+            0x02 if self.chip == Chip::Attiny2313 => {
+                // UBRRH (ATtiny2313): младшие 4 бита UBRR[11:8] (отдельный адрес, без URSEL).
+                self.uart_ubrrh = val & 0x0F;
+            }
+            0x03 if self.chip == Chip::Attiny2313 => {
+                // UCSRC (ATtiny2313): формат кадра (отдельный адрес, без URSEL).
+                self.uart_ucsrc = val & 0x7F;
             }
             0x1C => self.write_eecr(val),
             // TWI (только ATmega8): TWBR=0x20, TWSR=0x21, TWAR=0x22, TWDR=0x23, TWCR=0x56
@@ -210,7 +235,8 @@ impl Cpu {
     }
 
     fn ee_address(&self) -> usize {
-        if self.chip == Chip::Attiny13 {
+        if matches!(self.chip, Chip::Attiny13 | Chip::Attiny2313) {
+            // Один регистр EEAR (io 0x1E): 64 Б у ATtiny13, 128 Б у ATtiny2313.
             (self.data[0x3E] as usize) & (self.eeprom.len() - 1)
         } else {
             (((self.data[0x3F] as usize) << 8) | self.data[0x3E] as usize) & (self.eeprom.len() - 1)
@@ -223,6 +249,8 @@ impl Cpu {
                 admux & 0x03,
                 if admux & 0x40 != 0 { 1.1 } else { 5.0 },
             ),
+            // У ATtiny2313 нет АЦП; запись ADCSRA для него не обрабатывается (CLKPR).
+            Chip::Attiny2313 => (0, 5.0),
             Chip::Atmega8 => (
                 admux & 0x0F,
                 if (admux >> 6) & 3 == 3 { 2.56 } else { 5.0 },

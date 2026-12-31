@@ -4,7 +4,7 @@ use super::session::Session;
 use crate::avr::Chip;
 use crate::schematic::*;
 
-pub const EXAMPLES: [(&str, &str); 4] = [
+pub const EXAMPLES: [(&str, &str); 5] = [
     (
         "Мигание светодиодом — ATtiny13",
         "Прерывание по переполнению Timer0 переключает PB0; светодиод мигает с периодом около 0,44 с.",
@@ -21,6 +21,10 @@ pub const EXAMPLES: [(&str, &str); 4] = [
         "Часы на DS1307 — ATmega8",
         "ATmega8 читает DS1307 по аппаратному TWI (PC4/SDA, PC5/SCL), показывает часы и минуты на TM1637, печатает дату и время в UART; при CH=1 задаёт 12:34:56 27.12.2026.",
     ),
+    (
+        "UART 9600 и мигание — ATtiny2313",
+        "ATtiny2313 раз в ~0,52 с переключает светодиод на PB0 (прерывание Timer0) и печатает строку в UART 9600; принятые байты возвращает эхом.",
+    ),
 ];
 
 pub fn build_example(idx: usize) -> Session {
@@ -28,7 +32,8 @@ pub fn build_example(idx: usize) -> Session {
         0 => example_blink(),
         1 => example_button_relay(),
         2 => example_thermo(),
-        _ => example_rtc(),
+        3 => example_rtc(),
+        _ => example_t2313_uart(),
     }
 }
 
@@ -262,5 +267,23 @@ fn example_rtc() -> Session {
         "mega8_rtc.hex",
         hex,
         "Пример «Часы на DS1307»: нажмите «Запуск» (F5). Прошивка запустит часы DS1307 (12:34:56 27.12.2026), выведет время на TM1637 и в UART. Время и дату DS1307 можно менять в панели свойств справа.",
+    )
+}
+
+fn example_t2313_uart() -> Session {
+    let hex = include_str!("../../firmware/examples/tiny2313_uart.hex");
+    let mut sch = Schematic::default();
+    let mcu = sch.add_component(CompKind::Mcu { chip: Chip::Attiny2313 }, [140.0, 120.0]);
+    let led = sch.add_component(CompKind::Led { color: [230, 70, 50] }, [370.0, 200.0]);
+    // PB0 (вывод 12, индекс 11) → анод LED; катод → GND (вывод 10, индекс 9).
+    w(&mut sch, (mcu, 11), (led, 0));
+    w(&mut sch, (led, 1), (mcu, 9));
+    sch.clock_hz = 8_000_000;
+    Session::from_schematic(
+        "UART и мигание (ATtiny2313)",
+        sch,
+        "tiny2313_uart.hex",
+        hex,
+        "Пример «UART и мигание»: нажмите «Запуск» (F5) — светодиод HL1 мигает, в консоли UART появляются строки, а принятые байты возвращаются эхом.",
     )
 }

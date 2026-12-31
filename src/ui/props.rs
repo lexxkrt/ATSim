@@ -235,11 +235,12 @@ fn component_props(ui: &mut Ui, s: &mut Session, id: u32, actions: &mut Vec<Acti
             // Сначала — самые нужные элементы управления: модель, частота, прошивка.
             ui.label(RichText::new("Модель микроконтроллера").font(bold_font(11.8)).color(c_text_dim()));
             ui.horizontal(|ui| {
-                for other in [Chip::Attiny13, Chip::Atmega8] {
+                for other in [Chip::Attiny13, Chip::Attiny2313, Chip::Atmega8] {
                     if ui
                         .selectable_label(*chip == other, format!("{}", other.name()))
                         .on_hover_text(match other {
                             Chip::Attiny13 => "ATtiny13: 1 КБ Flash, 64 Б SRAM, 64 Б EEPROM, 8 выводов",
+                            Chip::Attiny2313 => "ATtiny2313: 2 КБ Flash, 128 Б SRAM, 128 Б EEPROM, 20 выводов, Timer0/Timer1, USART",
                             Chip::Atmega8 => "ATmega8: 8 КБ Flash, 1 КБ SRAM, 512 Б EEPROM, 28 выводов, USART",
                         })
                         .clicked()
@@ -1078,7 +1079,7 @@ fn overview(ui: &mut Ui, s: &mut Session, actions: &mut Vec<Action>) {
             .inner_margin(Margin::symmetric(8.0, 6.0))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("На схеме нет микроконтроллера. Добавьте ATtiny13 или ATmega8 из библиотеки слева.")
+                    RichText::new("На схеме нет микроконтроллера. Добавьте ATtiny13, ATtiny2313 или ATmega8 из библиотеки слева.")
                         .size(12.0)
                         .color(c_warn()),
                 );

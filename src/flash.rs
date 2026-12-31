@@ -18,7 +18,7 @@ pub const AVRDUDE_ENV: &str = "ATSIM_AVRDUDE";
 /// Страница загрузок avrdude (подсказка, если программа не найдена).
 pub const AVRDUDE_RELEASES_URL: &str = "https://github.com/avrdudes/avrdude/releases";
 /// Скорость ISP по умолчанию: ATtiny13 с заводской частотой 1,2 МГц не отвечает
-/// на быстрый SCK USBasp, а 125 кГц надёжно работают и для ATtiny13, и для ATmega8.
+/// на быстрый SCK USBasp, а 125 кГц надёжно работают для ATtiny13, ATtiny2313 и ATmega8.
 pub const DEFAULT_SCK: &str = "125kHz";
 /// Имя файла, в который сохраняется прошивка перед вызовом avrdude.
 pub const HEX_FILE_NAME: &str = "firmware.hex";
@@ -27,6 +27,7 @@ pub const HEX_FILE_NAME: &str = "firmware.hex";
 pub fn part_for_chip(chip: Chip) -> &'static str {
     match chip {
         Chip::Attiny13 => "t13",
+        Chip::Attiny2313 => "t2313",
         Chip::Atmega8 => "m8",
     }
 }
@@ -291,6 +292,94 @@ pub fn explain_failure(log: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Схема подключения программатора USBasp (ISP)
+// ---------------------------------------------------------------------------
+
+/// Стандартный 10-контактный разъём ISP программатора USBasp (2×5, вид со стороны
+/// шлейфа/ключом вверх): (контакт, сигнал). Контакты 4, 6, 8, 10 — общий GND.
+pub const USBASP_HEADER: [(&str, &str); 10] = [
+    ("1", "MOSI"),
+    ("2", "VCC"),
+    ("3", "NC"),
+    ("4", "GND"),
+    ("5", "RESET"),
+    ("6", "GND"),
+    ("7", "SCK"),
+    ("8", "GND"),
+    ("9", "MISO"),
+    ("10", "GND"),
+];
+
+/// Один провод ISP от разъёма USBasp к выводу микроконтроллера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IspWire {
+    /// Сигнал ISP: `MOSI`, `MISO`, `SCK`, `RESET`, `VCC` или `GND`.
+    pub signal: &'static str,
+    /// Контакты разъёма USBasp (номера 1..10; у GND их несколько через запятую).
+    pub usbasp_pins: &'static str,
+    /// Номер вывода МК в корпусе DIP (с 1).
+    pub mcu_pin: usize,
+    /// Имя вывода МК (совпадает с `schematic::mcu_pin_names`).
+    pub mcu_name: &'static str,
+    /// Подпись функции вывода (например, `MOSI`, `RESET`) или дополнение по питанию.
+    pub mcu_note: &'static str,
+}
+
+const ISP_TINY13: [IspWire; 6] = [
+    IspWire { signal: "MOSI", usbasp_pins: "1", mcu_pin: 5, mcu_name: "PB0", mcu_note: "MOSI" },
+    IspWire { signal: "MISO", usbasp_pins: "9", mcu_pin: 6, mcu_name: "PB1", mcu_note: "MISO" },
+    IspWire { signal: "SCK", usbasp_pins: "7", mcu_pin: 7, mcu_name: "PB2", mcu_note: "SCK" },
+    IspWire { signal: "RESET", usbasp_pins: "5", mcu_pin: 1, mcu_name: "PB5", mcu_note: "RESET" },
+    IspWire { signal: "VCC", usbasp_pins: "2", mcu_pin: 8, mcu_name: "VCC", mcu_note: "" },
+    IspWire { signal: "GND", usbasp_pins: "4, 6, 8, 10", mcu_pin: 4, mcu_name: "GND", mcu_note: "" },
+];
+
+const ISP_TINY2313: [IspWire; 6] = [
+    IspWire { signal: "MOSI", usbasp_pins: "1", mcu_pin: 17, mcu_name: "PB5", mcu_note: "MOSI" },
+    IspWire { signal: "MISO", usbasp_pins: "9", mcu_pin: 18, mcu_name: "PB6", mcu_note: "MISO" },
+    IspWire { signal: "SCK", usbasp_pins: "7", mcu_pin: 19, mcu_name: "PB7", mcu_note: "SCK" },
+    IspWire { signal: "RESET", usbasp_pins: "5", mcu_pin: 1, mcu_name: "PA2", mcu_note: "RESET" },
+    IspWire { signal: "VCC", usbasp_pins: "2", mcu_pin: 20, mcu_name: "VCC", mcu_note: "" },
+    IspWire { signal: "GND", usbasp_pins: "4, 6, 8, 10", mcu_pin: 10, mcu_name: "GND", mcu_note: "" },
+];
+
+const ISP_MEGA8: [IspWire; 6] = [
+    IspWire { signal: "MOSI", usbasp_pins: "1", mcu_pin: 17, mcu_name: "PB3", mcu_note: "MOSI" },
+    IspWire { signal: "MISO", usbasp_pins: "9", mcu_pin: 18, mcu_name: "PB4", mcu_note: "MISO" },
+    IspWire { signal: "SCK", usbasp_pins: "7", mcu_pin: 19, mcu_name: "PB5", mcu_note: "SCK" },
+    IspWire { signal: "RESET", usbasp_pins: "5", mcu_pin: 1, mcu_name: "PC6", mcu_note: "RESET" },
+    IspWire { signal: "VCC", usbasp_pins: "2", mcu_pin: 7, mcu_name: "VCC", mcu_note: "AVCC (вывод 20)" },
+    IspWire { signal: "GND", usbasp_pins: "4, 6, 8, 10", mcu_pin: 8, mcu_name: "GND", mcu_note: "вывод 22" },
+];
+
+/// Подключение USBasp (ISP) к выводам выбранного МК (корпус DIP).
+pub fn isp_wires(chip: Chip) -> &'static [IspWire] {
+    match chip {
+        Chip::Attiny13 => &ISP_TINY13,
+        Chip::Attiny2313 => &ISP_TINY2313,
+        Chip::Atmega8 => &ISP_MEGA8,
+    }
+}
+
+/// Подсказки к схеме подключения USBasp для выбранного МК.
+pub fn isp_hints(chip: Chip) -> &'static [&'static str] {
+    match chip {
+        Chip::Attiny13 => &[
+            "Заводская частота ATtiny13 — 1,2 МГц (внутренний генератор 9,6 МГц / 8), поэтому USBasp работает на скорости 125 кГц (в ATSim она выбрана по умолчанию).",
+            "Если плата питается от отдельного источника, провод VCC от USBasp не подключайте — соедините только GND.",
+        ],
+        Chip::Attiny2313 => &[
+            "Заводская частота ATtiny2313 — 1 МГц (внутренний генератор 8 МГц / 8): подходит скорость ISP 125 кГц.",
+            "VCC — вывод 20, GND — вывод 10. Если плата питается отдельно, VCC от USBasp не подключайте.",
+        ],
+        Chip::Atmega8 => &[
+            "Для ATmega8 соедините AVCC (вывод 20) с VCC, а вывод 22 — с GND; заводская частота 1 МГц, скорость ISP 125 кГц.",
+            "Если плата питается от отдельного источника, провод VCC от USBasp не подключайте — соедините только GND.",
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Разбор потока вывода avrdude (строки и прогресс-бар с возвратом каретки)
 // ---------------------------------------------------------------------------
 
@@ -374,6 +463,7 @@ mod tests {
     #[test]
     fn part_names_for_chips() {
         assert_eq!(part_for_chip(Chip::Attiny13), "t13");
+        assert_eq!(part_for_chip(Chip::Attiny2313), "t2313");
         assert_eq!(part_for_chip(Chip::Atmega8), "m8");
     }
 
@@ -509,6 +599,60 @@ mod tests {
         assert!(verify.contains("проверки"), "{}", verify);
         let generic = explain_failure("something strange happened");
         assert!(generic.contains("avrdude завершился с ошибкой"), "{}", generic);
+    }
+
+    #[test]
+    fn usbasp_header_matches_standard_isp_pinout() {
+        assert_eq!(USBASP_HEADER.len(), 10);
+        let sig = |pin: &str| USBASP_HEADER.iter().find(|(p, _)| *p == pin).map(|(_, s)| *s);
+        assert_eq!(sig("1"), Some("MOSI"));
+        assert_eq!(sig("2"), Some("VCC"));
+        assert_eq!(sig("3"), Some("NC"));
+        assert_eq!(sig("4"), Some("GND"));
+        assert_eq!(sig("5"), Some("RESET"));
+        assert_eq!(sig("6"), Some("GND"));
+        assert_eq!(sig("7"), Some("SCK"));
+        assert_eq!(sig("8"), Some("GND"));
+        assert_eq!(sig("9"), Some("MISO"));
+        assert_eq!(sig("10"), Some("GND"));
+    }
+
+    #[test]
+    fn isp_wiring_is_consistent_with_pin_names_and_header() {
+        use crate::schematic::{mcu_gpio_index, mcu_pin_names};
+        let signals = ["MOSI", "MISO", "SCK", "RESET", "VCC", "GND"];
+        // Ожидаемые номера выводов DIP для сигналов ISP: MOSI, MISO, SCK, RESET.
+        let expected = [
+            (Chip::Attiny13, 5usize, 6, 7, 1),
+            (Chip::Attiny2313, 17, 18, 19, 1),
+            (Chip::Atmega8, 17, 18, 19, 1),
+        ];
+        for (chip, mosi, miso, sck, reset) in expected {
+            let wires = isp_wires(chip);
+            let got: Vec<&str> = wires.iter().map(|w| w.signal).collect();
+            assert_eq!(got, signals, "{:?}", chip);
+            let pin_of = |s: &str| wires.iter().find(|w| w.signal == s).unwrap().mcu_pin;
+            assert_eq!((pin_of("MOSI"), pin_of("MISO"), pin_of("SCK"), pin_of("RESET")), (mosi, miso, sck, reset), "{:?}", chip);
+            let names = mcu_pin_names(chip);
+            for w in wires {
+                assert!(w.mcu_pin >= 1 && w.mcu_pin <= names.len(), "{:?} {:?}: нет вывода {}", chip, w.signal, w.mcu_pin);
+                assert_eq!(names[w.mcu_pin - 1], w.mcu_name, "{:?} {:?}", chip, w.signal);
+                // Контакты USBasp в описании провода соответствуют стандартному разъёму.
+                for part in w.usbasp_pins.split(',') {
+                    let p = part.trim();
+                    let (_, header_sig) = USBASP_HEADER
+                        .iter()
+                        .find(|(n, _)| *n == p)
+                        .unwrap_or_else(|| panic!("{:?}: нет контакта {} на разъёме USBasp", w.signal, p));
+                    assert_eq!(*header_sig, w.signal, "{:?}: контакт {} на USBasp — это {}", w.signal, p, header_sig);
+                }
+                // Сигнальные выводы (MOSI/MISO/SCK/RESET) — это выводы GPIO МК.
+                if matches!(w.signal, "MOSI" | "MISO" | "SCK" | "RESET") {
+                    assert!(mcu_gpio_index(chip, w.mcu_pin - 1).is_some(), "{:?}: {:?} не GPIO", chip, w.signal);
+                }
+            }
+            assert!(!isp_hints(chip).is_empty());
+        }
     }
 
     #[test]

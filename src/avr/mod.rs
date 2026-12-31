@@ -1,4 +1,4 @@
-//! Ядро эмуляции 8-битных AVR: ATtiny13 и ATmega8.
+//! Ядро эмуляции 8-битных AVR: ATtiny13, ATtiny2313 и ATmega8.
 pub mod cpu;
 pub mod disasm;
 
@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Chip {
     Attiny13,
+    Attiny2313,
     Atmega8,
 }
 
@@ -14,6 +15,7 @@ impl Chip {
     pub fn name(self) -> &'static str {
         match self {
             Chip::Attiny13 => "ATtiny13",
+            Chip::Attiny2313 => "ATtiny2313",
             Chip::Atmega8 => "ATmega8",
         }
     }
@@ -27,6 +29,16 @@ impl Chip {
                 eeprom_size: 64,
                 ramend: 0x9F,
                 default_clock: 1_200_000,
+            },
+            Chip::Attiny2313 => DeviceInfo {
+                name: "ATtiny2313",
+                flash_words: 1024,
+                flash_bytes: 2048,
+                sram_size: 128,
+                eeprom_size: 128,
+                ramend: 0xDF,
+                // Заводская частота: внутренний генератор 8 МГц с делителем на 8.
+                default_clock: 1_000_000,
             },
             Chip::Atmega8 => DeviceInfo {
                 name: "ATmega8",
